@@ -3,9 +3,12 @@ import { dirname, resolve } from 'node:path';
 import { connect } from '../ledger/database.js';
 import { listHolding, releasedMaterials, verifyLedger, watermarkAudit } from '../ledger/inspection.js';
 import { createSeal, verifyReceipt } from '../ledger/receipt.js';
+import {
+  listDeliveryPaths, listGrants, registerGrant, revokeGrant, verifyDelegationLedger
+} from '../ledger/delegation.js';
 import { buildTrust } from '../trust/registry.js';
 import { demand, parseJson, safeNum, shape, text } from '../wire/value.js';
-import { readReceipt, receive, reviewHeld } from './ingress.js';
+import { readGrantReceipt, readReceipt, receive, reviewHeld } from './ingress.js';
 
 function readLocal(path, max) {
   const info = statSync(path);
@@ -61,6 +64,24 @@ export function openGateway(settings, now = () => new Date().toISOString()) {
     },
     receipt(pin, streamId, id) {
       return readReceipt(db, trust, pin, streamId, id);
+    },
+    grantReceipt(pin, grantId, id) {
+      return readGrantReceipt(db, trust, pin, grantId, id);
+    },
+    registerDelegation(raw, details = {}) {
+      return registerGrant(db, trust, seal(), raw, details, now());
+    },
+    revokeDelegation(raw) {
+      return revokeGrant(db, seal(), raw, now());
+    },
+    delegations(grantId) {
+      return listGrants(db, trust, grantId, Date.parse(now()));
+    },
+    deliveryPaths(from, streamId, filters = {}) {
+      return listDeliveryPaths(db, trust, from, streamId, filters);
+    },
+    delegationAudit() {
+      return db.read(() => verifyDelegationLedger(db, trust));
     },
     review(from, streamId, details) {
       return reviewHeld(db, trust, seal(), from, streamId, details, now());

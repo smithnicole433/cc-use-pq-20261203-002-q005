@@ -10,8 +10,9 @@ export function authenticateRetained(db, trust, item) {
     content: Buffer.from(saved.body).toString('base64')
   };
   const verified = packet(raw);
-  const route = trust.authenticate(trust.fromCertificate(item.pin), verified);
-  demand(route.key === item.route && verified.digest === item.digest
+  // 留存件的签发身份始终是 claims.from 的原站；递交路径（直连/代递）由 delivery_paths 另行证明。
+  const originAuth = trust.authenticateSigned(verified);
+  demand(originAuth.route.key === item.route && verified.digest === item.digest
     && verified.claims.prior === item.prior && verified.claims.id === item.id
     && verified.claims.seq === item.sequence && sha(verified.bytes) === verified.claims.payloadDigest,
   'retained_provenance', '已留存材料与原签发证据不一致', 409);
@@ -25,9 +26,9 @@ function verifyHeader(trust, raw) {
   const signatureBytes = Buffer.from(raw.signature, 'base64');
   demand(sha(signed) === raw.digest && signatureBytes.length === 64,
     'freeze_material_digest', '保全证据摘要不一致', 409);
-  return trust.authenticate(trust.fromCertificate(raw.pin), {
+  return trust.authenticateSigned({
     claims: claim, sentAt: instant(claim.sentAt, '保全报文签发时间'), signed, signatureBytes
-  }).key;
+  }).route.key;
 }
 
 export function verifyFreeze(trust, record, route, proof) {

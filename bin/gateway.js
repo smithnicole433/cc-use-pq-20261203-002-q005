@@ -12,7 +12,12 @@ const instructions = {
     'review 配置文件 来源站 传输流 处置文件',
     'export 配置文件 来源站 传输流 [起始回执号] [页大小]',
     'audit 配置文件 [起始回执号] [页大小]',
-    'audit-stream 配置文件 来源站 传输流 [起始序号] [页大小]'
+    'audit-stream 配置文件 来源站 传输流 [起始序号] [页大小]',
+    'delegate 配置文件 代递授权书文件 [审批经办人]',
+    'revoke-delegation 配置文件 撤回文件',
+    'delegations 配置文件 [授权编号]',
+    'paths 配置文件 来源站 传输流 [路径游标] [页大小]',
+    'delegation-audit 配置文件'
   ]
 };
 
@@ -43,9 +48,32 @@ function reviewFile(file) {
   return parseJson(readFileSync(file));
 }
 
+function jsonFile(file, max = 65_536, field = 'JSON 文件') {
+  demand(file && statSync(file).isFile() && statSync(file).size <= max,
+    'input_file', `需要可读且不超过 ${max} 字节的${field}`);
+  return parseJson(readFileSync(file));
+}
+
 function runAction(api, action, args) {
   if (action === 'audit') {
     return api.audit(filters(args));
+  }
+  if (action === 'delegate') {
+    const [grantFile, operator] = args;
+    demand(grantFile, 'arguments', '需要指定代递授权书文件');
+    return api.registerDelegation(jsonFile(grantFile, 131_072, '代递授权书'),
+      { operator: operator ?? 'safety-officer' });
+  }
+  if (action === 'revoke-delegation') {
+    const [revocationFile] = args;
+    demand(revocationFile, 'arguments', '需要指定撤回处置 JSON 文件');
+    return api.revokeDelegation(jsonFile(revocationFile, 8192, '撤回文件'));
+  }
+  if (action === 'delegations') {
+    return api.delegations(args[0]);
+  }
+  if (action === 'delegation-audit') {
+    return api.delegationAudit();
   }
   const [source, route, ...rest] = args;
   demand(source && route, 'arguments', '需要指定来源站和传输流');
@@ -56,6 +84,8 @@ function runAction(api, action, args) {
       return api.export(source, route, filters(rest));
     case 'audit-stream':
       return api.auditStream(source, route, filters(rest));
+    case 'paths':
+      return api.deliveryPaths(source, route, filters(rest));
     case 'review':
       demand(rest.length === 1, 'arguments', '需要指定一个处置文件');
       return api.review(source, route, reviewFile(rest[0]));

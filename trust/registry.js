@@ -105,6 +105,9 @@ export function buildTrust(raw) {
     localStation,
     fingerprint,
     seal: { id: sealId, key: sealKey },
+    station(id) {
+      return stations.get(id) ?? null;
+    },
     route(from, stream) {
       const found = routes.get(nameFor(from, stream));
       demand(found, 'route_unknown', '传输流未登记', 403);
@@ -115,18 +118,26 @@ export function buildTrust(raw) {
       demand(station, 'station_not_allowed', '接收站未登记该证书', 403);
       return station.id;
     },
-    authenticate(peer, envelope) {
+    // 只核验签发身份：声明中的原站、目的站、原传输流、密钥时窗与 Ed25519 签名。
+    // TLS 连接属于谁由调用方另行判定（原站直连或凭代递授权的代递站）。
+    authenticateSigned(envelope) {
       const { claims } = envelope;
-      const station = stations.get(peer);
-      demand(station && peer === claims.from && claims.to === localStation,
+      const station = stations.get(claims.from);
+      demand(station && claims.to === localStation,
         'station_binding', '连接站点与来件的通信范围不符', 403);
-      const route = this.route(peer, claims.stream);
+      const route = this.route(claims.from, claims.stream);
       const candidate = station.keys.get(claims.keyId);
       demand(candidate && envelope.sentAt >= candidate.notBefore && envelope.sentAt < candidate.notAfter,
         'key_inactive', '报文密钥在签发时点不适用', 403);
       demand(verify(null, Buffer.from(envelope.signed), candidate.key, envelope.signatureBytes),
         'signature_unverified', '报文签名未通过验证', 403);
-      return route;
+      return { origin: station.id, route };
+    },
+    authenticate(peer, envelope) {
+      const authenticated = this.authenticateSigned(envelope);
+      demand(peer === authenticated.origin,
+        'station_binding', '连接站点与来件的通信范围不符', 403);
+      return authenticated.route;
     },
     requireFresh(envelope, now) {
       const at = instant(now, '接收时间');

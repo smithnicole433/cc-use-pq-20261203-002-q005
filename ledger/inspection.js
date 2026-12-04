@@ -2,6 +2,7 @@ import { ZERO } from '../wire/envelope.js';
 import { canonical, demand, label, safeNum, sha, shape } from '../wire/value.js';
 import { auditReceiptProjection, dispositionFor, receiptAt, receiptPage, verifyReceipt } from './receipt.js';
 import { authenticateRetained, verifyFreeze } from './provenance.js';
+import { verifyDelegationLedger } from './delegation.js';
 import { buffered, getAt, getId, pageReleased, stream } from './state.js';
 
 function filterPage(raw, afterLabel = '游标', defaultLimit = 25) {
@@ -62,7 +63,14 @@ export function releasedMaterials(db, trust, from, streamId, filters) {
       demand(proof?.statement.kind === 'released' && ownReceipt(proof, item, trust.localStation)
         && verifyReceipt(proof, trust.seal) && linked(db, proof),
       'export_integrity', '导出材料或放行凭据的完整性校验失败', 409);
-      return { ...present(item), content: verified.bytes.toString('base64'), receipt: proof };
+      const paths = db.all(`SELECT path,peer,grant_id,grant_digest,seen_count,first_seen,last_seen
+        FROM delivery_paths WHERE route=? AND id=? ORDER BY idx`, route, item.id)
+        .map(row => ({
+          path: row.path, peer: row.peer,
+          grantId: row.grant_id || null, grantDigest: row.grant_digest || null,
+          seenCount: row.seen_count, firstSeen: row.first_seen, lastSeen: row.last_seen
+        }));
+      return { ...present(item), content: verified.bytes.toString('base64'), receipt: proof, deliveryPaths: paths };
     });
     return { items, next: rows.length > limit ? items.at(-1).receipt.index : null };
   });
@@ -123,6 +131,9 @@ export function verifyLedger(db, trust, filters) {
       } catch {
         add(index, 'material_provenance');
       }
+    }
+    for (const issue of verifyDelegationLedger(db, trust).issues) {
+      report.push(issue);
     }
     return { after, through: end, tail: last, issues: report, next: end < last ? end : null };
   });

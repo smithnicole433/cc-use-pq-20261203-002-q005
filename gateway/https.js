@@ -72,6 +72,12 @@ export function createTransport(api, credentials, log = () => {}) {
         send(response, 200, { data: api.receipt(pin, lookup[1], lookup[2]) });
         return;
       }
+      const grantLookup = request.method === 'GET' &&
+        /^\/v1\/delegations\/([a-z][a-z0-9-]{0,47})\/receipts\/([a-z][a-z0-9-]{0,47})$/.exec(request.url);
+      if (grantLookup) {
+        send(response, 200, { data: api.grantReceipt(pin, grantLookup[1], grantLookup[2]) });
+        return;
+      }
       throw new Refusal('route_not_found', 404, '通信端点不存在');
     } catch (error) {
       request.resume();

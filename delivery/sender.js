@@ -25,6 +25,11 @@ CREATE TABLE IF NOT EXISTS outgoing (
   CHECK ((state IS NULL) = (observed_idx IS NULL)),
   CHECK ((state IS NULL) = (observed IS NULL))
 ) STRICT;
+CREATE TABLE IF NOT EXISTS grants (
+  grant_id TEXT PRIMARY KEY,
+  digest TEXT NOT NULL UNIQUE,
+  document TEXT NOT NULL
+) STRICT;
 `;
 
 function normalizeIdentity(settings, privateKey) {
@@ -157,6 +162,46 @@ export function openSender(file, settings, privateKey, receiptSeal, now = () => 
         && verify(null, Buffer.from(envelope.signed), identity.publicKey, envelope.signatureBytes),
         'sender_integrity', '本地发送簿材料校验失败', 409);
       return raw;
+    },
+    issueGrant(spec) {
+      shape(spec, ['grantId', 'relay', 'stream', 'validFrom', 'validUntil', 'ids']);
+      const route = scope(spec.stream);
+      const grantId = label(spec.grantId, '代递授权编号');
+      const relay = label(spec.relay, '代递站');
+      const validFrom = spec.validFrom;
+      const validUntil = spec.validUntil;
+      const fromMs = instant(validFrom, '授权生效时间');
+      const untilMs = instant(validUntil, '授权截止时间');
+      demand(fromMs < untilMs, 'grant_window', '代递授权使用期起止无效');
+      demand(relay !== identity.source, 'grant_self_relay', '代递站不能是原站自身');
+      demand(Array.isArray(spec.ids) && spec.ids.length > 0 && spec.ids.length <= 200,
+        'bad_grant_items', '授权清单需要 1 到 200 个已签发材料编号');
+      const items = [];
+      const listed = new Set();
+      for (const rawId of spec.ids) {
+        const row = lookup(route, rawId);
+        demand(!listed.has(row.id), 'duplicate_grant_item', '授权清单中材料编号重复');
+        listed.add(row.id);
+        items.push({ id: row.id, digest: row.digest });
+      }
+      items.sort((a, b) => a.id.localeCompare(b.id));
+      const claims = {
+        version: 1, grantId, origin: identity.source, relay, receiver: identity.destination,
+        stream: route, keyId: identity.keyId, validFrom, validUntil, items
+      };
+      const digest = sha(canonical(claims));
+      const signature = sign(null, Buffer.from(canonical(claims)), identity.key).toString('base64');
+      const document = JSON.stringify({ claims, signature });
+      return within(() => {
+        const existing = db.prepare('SELECT digest,document FROM grants WHERE grant_id=?').get(grantId);
+        if (existing) {
+          demand(existing.digest === digest, 'grant_id_used', '代递授权编号已绑定另一份授权书', 409);
+          return JSON.parse(existing.document);
+        }
+        db.prepare('INSERT INTO grants(grant_id,digest,document) VALUES(?,?,?)')
+          .run(grantId, digest, document);
+        return { claims, signature };
+      });
     },
     observe(stream, id, proof) {
       return within(() => {

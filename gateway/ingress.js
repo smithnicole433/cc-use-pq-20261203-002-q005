@@ -2,6 +2,7 @@ import { holds, packet } from '../wire/envelope.js';
 import { demand, hashText, instant, label, member, shape, text } from '../wire/value.js';
 import { advance, appendPacket, freeze, getAt, getId, setDisposition, stream } from '../ledger/state.js';
 import { dispositionFor, lastFor, signReceipt } from '../ledger/receipt.js';
+import { authorizeDelivery, getGrantRow, pathView, recordPath } from '../ledger/delegation.js';
 
 function authenticatedFact(item) {
   return { digest: item.digest, claim: item.claims, signature: item.signature, pin: item.pin };
@@ -68,17 +69,25 @@ function response(db, route, id, replayed = false) {
 }
 
 export function receive(db, trust, seal, pin, body, at) {
-  instant(at, '接收时间');
+  const atMs = instant(at, '接收时间');
   const peer = trust.fromCertificate(hashText(pin, 'TLS 指纹'));
   const envelope = packet(body);
-  const route = trust.authenticate(peer, envelope);
+  // 原件签名与原传输流按声明中的原站核验；TLS 连接方可能是原站或获授权代递站。
+  const originAuth = trust.authenticateSigned(envelope);
+  const route = originAuth.route;
   const reasons = holds(envelope, route);
   demand(!reasons.includes('payload_digest'), 'payload_integrity', '材料正文与其签发摘要不一致', 422);
   const { claims } = envelope;
   return db.write(() => {
+    const path = authorizeDelivery(db, trust, peer, originAuth, envelope, atMs);
     const exact = getId(db, route.key, claims.id);
     if (exact?.digest === envelope.digest) {
-      return response(db, route.key, claims.id, true);
+      const outcome = response(db, route.key, claims.id, true);
+      recordPath(db, {
+        route, envelope, path, peer, pin, at,
+        receiptIndex: outcome.receipt?.index ?? null
+      });
+      return { ...outcome, delivery: pathView(path) };
     }
     trust.requireFresh(envelope, at);
     const current = stream(db, route.key, true);
@@ -91,7 +100,8 @@ export function receive(db, trust, seal, pin, body, at) {
         proposed: authenticatedFact(item),
         originals: originals.map(authenticatedFact)
       });
-      return { receipt: null, alert, watermark: current.sequence, frozen: true, replayed: false };
+      return { receipt: null, alert, watermark: current.sequence, frozen: true, replayed: false,
+        delivery: pathView(path) };
     }
     demand(claims.seq > current.sequence && claims.seq <= current.sequence + route.maxAhead,
       'window_exceeded', '来件序号超出安全暂存窗口', 409);
@@ -100,7 +110,12 @@ export function receive(db, trust, seal, pin, body, at) {
       bufferedDisposition(db, seal, item, at);
     }
     drain(db, seal, route.key, at);
-    return response(db, route.key, item.id);
+    const outcome = response(db, route.key, item.id);
+    recordPath(db, {
+      route, envelope, path, peer, pin, at,
+      receiptIndex: outcome.receipt?.index ?? null
+    });
+    return { ...outcome, delivery: pathView(path) };
   });
 }
 
@@ -111,6 +126,25 @@ export function readReceipt(db, trust, pin, streamId, itemId) {
     const id = label(itemId, '材料编号');
     const latest = lastFor(db, route, id);
     demand(latest, 'receipt_absent', '未找到本发送站的来件回执', 404);
+    return response(db, route, id);
+  });
+}
+
+// 代递站凭具体授权编号查收清单内签发件的回执；撤回或过期只阻止新代递，不改变已批准清单的查收范围。
+export function readGrantReceipt(db, trust, pin, grantIdRaw, itemIdRaw) {
+  const peer = trust.fromCertificate(hashText(pin, 'TLS 指纹'));
+  const grantId = label(grantIdRaw, '代递授权编号');
+  const id = label(itemIdRaw, '材料编号');
+  return db.read(() => {
+    const grant = getGrantRow(db, grantId);
+    demand(grant.relay === peer, 'delegation_peer_mismatch',
+      '该代递授权不属于当前 TLS 连接站', 403);
+    const items = JSON.parse(grant.items_json);
+    demand(items.some(item => item.id === id), 'delegation_out_of_scope',
+      '代递授权清单不含该材料编号，禁止查收其他回执', 403);
+    const route = trust.route(grant.origin, grant.stream).key;
+    const latest = lastFor(db, route, id);
+    demand(latest, 'receipt_absent', '未找到该签发件的回执', 404);
     return response(db, route, id);
   });
 }
